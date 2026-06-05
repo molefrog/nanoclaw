@@ -1,5 +1,7 @@
 /**
- * Core MCP tools: send_message, send_file, edit_message, add_reaction.
+ * Core MCP tools: send_message, send_file, edit_message, add_reaction,
+ * pin_message, unpin_message, send_poll, send_video_note, send_web_app,
+ * send_sticker.
  *
  * All outbound tools resolve destinations via the local destination map
  * (see destinations.ts). Agents reference destinations by name; the map
@@ -260,4 +262,353 @@ export const addReaction: McpToolDefinition = {
   },
 };
 
-registerTools([sendMessage, sendFile, editMessage, addReaction]);
+export const pinMessage: McpToolDefinition = {
+  tool: {
+    name: 'pin_message',
+    description: 'Pin a previously sent message in the Telegram chat.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        messageId: { type: 'integer', description: 'Message ID (the numeric id shown in messages)' },
+      },
+      required: ['messageId'],
+    },
+  },
+  async handler(args) {
+    const seq = Number(args.messageId);
+    if (!seq) return err('messageId is required');
+
+    const platformId = getMessageIdBySeq(seq);
+    if (!platformId) return err(`Message #${seq} not found`);
+
+    const routing = getRoutingBySeq(seq);
+    if (!routing || !routing.channel_type || !routing.platform_id) {
+      return err(`Cannot determine destination for message #${seq}`);
+    }
+
+    const id = generateId();
+    writeMessageOut({
+      id,
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ operation: 'pin', messageId: platformId }),
+    });
+
+    log(`pin_message: #${seq} → ${platformId}`);
+    return ok(`Pin queued for #${seq}`);
+  },
+};
+
+export const unpinMessage: McpToolDefinition = {
+  tool: {
+    name: 'unpin_message',
+    description: 'Unpin a message in the Telegram chat. Omit messageId to unpin all pinned messages.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        messageId: {
+          type: 'integer',
+          description: 'Message ID to unpin (omit to unpin all pinned messages)',
+        },
+        to: { type: 'string', description: 'Destination name (optional if one destination)' },
+      },
+    },
+  },
+  async handler(args) {
+    const id = generateId();
+
+    if (args.messageId) {
+      const seq = Number(args.messageId);
+      const platformId = getMessageIdBySeq(seq);
+      if (!platformId) return err(`Message #${seq} not found`);
+
+      const routing = getRoutingBySeq(seq);
+      if (!routing || !routing.channel_type || !routing.platform_id) {
+        return err(`Cannot determine destination for message #${seq}`);
+      }
+
+      writeMessageOut({
+        id,
+        kind: 'chat',
+        platform_id: routing.platform_id,
+        channel_type: routing.channel_type,
+        thread_id: routing.thread_id,
+        content: JSON.stringify({ operation: 'unpin', messageId: platformId }),
+      });
+
+      log(`unpin_message: #${seq} → ${platformId}`);
+      return ok(`Unpin queued for #${seq}`);
+    } else {
+      const routing = resolveRouting(args.to as string | undefined);
+      if ('error' in routing) return err(routing.error);
+
+      writeMessageOut({
+        id,
+        kind: 'chat',
+        platform_id: routing.platform_id,
+        channel_type: routing.channel_type,
+        thread_id: routing.thread_id,
+        content: JSON.stringify({ operation: 'unpin' }),
+      });
+
+      log(`unpin_message: → ${routing.resolvedName}`);
+      return ok(`Unpin all queued for ${routing.resolvedName}`);
+    }
+  },
+};
+
+export const sendPoll: McpToolDefinition = {
+  tool: {
+    name: 'send_poll',
+    description: 'Send a poll to a Telegram chat.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Destination name (optional if one destination)' },
+        question: { type: 'string', description: 'Poll question' },
+        options: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Poll options (2–10 items)',
+        },
+        isAnonymous: { type: 'boolean', description: 'Whether the poll is anonymous (default: true)' },
+        allowsMultipleAnswers: {
+          type: 'boolean',
+          description: 'Whether multiple answers are allowed (default: false)',
+        },
+        type: {
+          type: 'string',
+          enum: ['regular', 'quiz'],
+          description: 'Poll type (default: regular)',
+        },
+      },
+      required: ['question', 'options'],
+    },
+  },
+  async handler(args) {
+    const question = args.question as string;
+    const options = args.options as string[];
+    if (!question) return err('question is required');
+    if (!Array.isArray(options) || options.length < 2) return err('options must have at least 2 items');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    const id = generateId();
+    writeMessageOut({
+      id,
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({
+        operation: 'poll',
+        question,
+        options,
+        isAnonymous: args.isAnonymous ?? true,
+        allowsMultipleAnswers: args.allowsMultipleAnswers ?? false,
+        type: args.type ?? 'regular',
+      }),
+    });
+
+    log(`send_poll: ${id} → ${routing.resolvedName}`);
+    return ok(`Poll queued for ${routing.resolvedName} (id: ${id})`);
+  },
+};
+
+export const sendVideoNote: McpToolDefinition = {
+  tool: {
+    name: 'send_video_note',
+    description: 'Send a video note (circle video / кружочек) to a Telegram chat.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Destination name (optional if one destination)' },
+        path: { type: 'string', description: 'File path of the video note (relative to /workspace/agent/ or absolute)' },
+        duration: { type: 'integer', description: 'Video duration in seconds (optional)' },
+        length: { type: 'integer', description: 'Video diameter in pixels — width must equal height (optional)' },
+      },
+      required: ['path'],
+    },
+  },
+  async handler(args) {
+    const filePath = args.path as string;
+    if (!filePath) return err('path is required');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve('/workspace/agent', filePath);
+    if (!fs.existsSync(resolvedPath)) return err(`File not found: ${filePath}`);
+
+    const id = generateId();
+    const filename = path.basename(resolvedPath);
+
+    const outboxDir = path.join('/workspace/outbox', id);
+    fs.mkdirSync(outboxDir, { recursive: true });
+    fs.copyFileSync(resolvedPath, path.join(outboxDir, filename));
+
+    const contentObj: Record<string, unknown> = {
+      operation: 'video_note',
+      filename,
+      files: [filename],
+    };
+    if (args.duration !== undefined) contentObj.duration = Number(args.duration);
+    if (args.length !== undefined) contentObj.length = Number(args.length);
+
+    writeMessageOut({
+      id,
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify(contentObj),
+    });
+
+    log(`send_video_note: ${id} → ${routing.resolvedName} (${filename})`);
+    return ok(`Video note queued for ${routing.resolvedName} (id: ${id})`);
+  },
+};
+
+export const sendVoiceMessage: McpToolDefinition = {
+  tool: {
+    name: 'send_voice_message',
+    description:
+      'Send a native Telegram voice message (round voice note with waveform). The file must be OGG/OPUS — convert first with ffmpeg if needed, e.g. `ffmpeg -i in.mp3 -c:a libopus -b:a 48k out.ogg`.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Destination name (optional if one destination)' },
+        path: { type: 'string', description: 'File path of the OGG/OPUS audio (relative to /workspace/agent/ or absolute)' },
+        duration: { type: 'integer', description: 'Audio duration in seconds (optional)' },
+        caption: { type: 'string', description: 'Caption text (optional)' },
+      },
+      required: ['path'],
+    },
+  },
+  async handler(args) {
+    const filePath = args.path as string;
+    if (!filePath) return err('path is required');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve('/workspace/agent', filePath);
+    if (!fs.existsSync(resolvedPath)) return err(`File not found: ${filePath}`);
+
+    const id = generateId();
+    const filename = path.basename(resolvedPath);
+
+    const outboxDir = path.join('/workspace/outbox', id);
+    fs.mkdirSync(outboxDir, { recursive: true });
+    fs.copyFileSync(resolvedPath, path.join(outboxDir, filename));
+
+    const contentObj: Record<string, unknown> = {
+      operation: 'voice',
+      filename,
+      files: [filename],
+    };
+    if (args.duration !== undefined) contentObj.duration = Number(args.duration);
+    if (args.caption !== undefined) contentObj.caption = String(args.caption);
+
+    writeMessageOut({
+      id,
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify(contentObj),
+    });
+
+    log(`send_voice_message: ${id} → ${routing.resolvedName} (${filename})`);
+    return ok(`Voice message queued for ${routing.resolvedName} (id: ${id})`);
+  },
+};
+
+export const sendWebApp: McpToolDefinition = {
+  tool: {
+    name: 'send_web_app',
+    description: 'Send a message with a Telegram Mini App (Web App) button.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Destination name (optional if one destination)' },
+        text: { type: 'string', description: 'Message text to display above the button' },
+        url: { type: 'string', description: 'URL of the Mini App to open' },
+        buttonText: { type: 'string', description: 'Button label (default: "Open App")' },
+      },
+      required: ['text', 'url'],
+    },
+  },
+  async handler(args) {
+    const text = args.text as string;
+    const url = args.url as string;
+    if (!text) return err('text is required');
+    if (!url) return err('url is required');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    const id = generateId();
+    writeMessageOut({
+      id,
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({
+        operation: 'web_app',
+        text,
+        url,
+        buttonText: (args.buttonText as string) || 'Open App',
+      }),
+    });
+
+    log(`send_web_app: ${id} → ${routing.resolvedName}`);
+    return ok(`Web App message queued for ${routing.resolvedName} (id: ${id})`);
+  },
+};
+
+export const sendSticker: McpToolDefinition = {
+  tool: {
+    name: 'send_sticker',
+    description: 'Send a sticker to a Telegram chat by its file ID.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        to: { type: 'string', description: 'Destination name (optional if one destination)' },
+        fileId: { type: 'string', description: 'Telegram sticker file ID' },
+      },
+      required: ['fileId'],
+    },
+  },
+  async handler(args) {
+    const fileId = args.fileId as string;
+    if (!fileId) return err('fileId is required');
+
+    const routing = resolveRouting(args.to as string | undefined);
+    if ('error' in routing) return err(routing.error);
+
+    const id = generateId();
+    writeMessageOut({
+      id,
+      in_reply_to: getCurrentInReplyTo(),
+      kind: 'chat',
+      platform_id: routing.platform_id,
+      channel_type: routing.channel_type,
+      thread_id: routing.thread_id,
+      content: JSON.stringify({ operation: 'sticker', fileId }),
+    });
+
+    log(`send_sticker: ${id} → ${routing.resolvedName}`);
+    return ok(`Sticker queued for ${routing.resolvedName} (id: ${id})`);
+  },
+};
+
+registerTools([sendMessage, sendFile, editMessage, addReaction, pinMessage, unpinMessage, sendPoll, sendVideoNote, sendWebApp, sendSticker, sendVoiceMessage]);

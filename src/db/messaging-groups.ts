@@ -14,6 +14,7 @@ import {
   getDestinationByTarget,
   normalizeName,
 } from '../modules/agent-to-agent/db/agent-destinations.js';
+import { getAgentGroup } from './agent-groups.js';
 import { getDb, hasTable } from './connection.js';
 
 // ── Messaging Groups ──
@@ -176,7 +177,16 @@ export function createMessagingGroupAgent(mga: MessagingGroupAgent): void {
   const base = normalizeName(mg.name || `${mg.channel_type}-${mga.messaging_group_id.slice(0, 8)}`);
   let localName = base;
   let suffix = 2;
-  while (getDestinationByName(mga.agent_group_id, localName)) {
+  // Avoid colliding with another destination's name AND with the agent's own
+  // identity name. The agent is told "You are <agent name>" and inbound
+  // messages are tagged `from="<destination name>"`; if a destination's name
+  // equals the agent's own name (e.g. a Telegram group whose title matches the
+  // bot's name), the agent reads its own incoming message as coming from
+  // itself and can't address a reply back to it — it misroutes to some other
+  // destination instead. Reserving the agent's name keeps "reply to where it
+  // came from" working.
+  const selfName = normalizeName(getAgentGroup(mga.agent_group_id)?.name ?? '');
+  while (getDestinationByName(mga.agent_group_id, localName) || localName === selfName) {
     localName = `${base}-${suffix}`;
     suffix++;
   }
