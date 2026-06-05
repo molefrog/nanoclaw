@@ -17,6 +17,7 @@ import {
   type Adapter,
   type ConcurrencyStrategy,
   type Message as ChatMessage,
+  type ReactionEvent,
 } from 'chat';
 import { log } from '../log.js';
 import { SqliteStateAdapter } from '../state-sqlite.js';
@@ -74,6 +75,21 @@ export interface ChatSdkBridgeConfig {
    * and reactions still target the head of the reply.
    */
   maxTextLength?: number;
+  /**
+   * Optional handler for incoming emoji reactions from the platform.
+   * Called for each added or removed reaction. The adapter must have
+   * the relevant update type in its allowed_updates (e.g. message_reaction
+   * for Telegram) for this to fire.
+   */
+  onReaction?: (event: ReactionEvent) => void | Promise<void>;
+  /**
+   * Optional hook to enrich the serialized inbound message from the platform's
+   * raw payload, before `raw` is dropped. Lets an adapter surface fields the
+   * Chat SDK doesn't map (e.g. Telegram stickers) into what the agent sees.
+   * Mutate `serialized` in place.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  enrichInbound?: (serialized: Record<string, any>, raw: Record<string, any>) => void | Promise<void>;
 }
 
 /**
@@ -166,6 +182,12 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const replyTo = config.extractReplyContext(message.raw as Record<string, any>);
       if (replyTo) serialized.replyTo = replyTo;
+    }
+
+    // Platform-specific enrichment from raw (e.g. Telegram stickers) — raw is dropped below.
+    if (config.enrichInbound && message.raw) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await config.enrichInbound(serialized, message.raw as Record<string, any>);
     }
 
     // Project chat-sdk's nested author into the flat sender fields the router
@@ -296,6 +318,10 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
 
         setupConfig.onAction(questionId, selectedOption, userId);
       });
+
+      if (config.onReaction) {
+        chat.onReaction(config.onReaction);
+      }
 
       await chat.initialize();
 

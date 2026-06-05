@@ -17,7 +17,7 @@
  */
 import { recordDroppedMessage } from '../../db/dropped-messages.js';
 import { getAgentGroup, getAllAgentGroups } from '../../db/agent-groups.js';
-import { createMessagingGroupAgent, setMessagingGroupDeniedAt } from '../../db/messaging-groups.js';
+import { createMessagingGroupAgent, getMessagingGroup, setMessagingGroupDeniedAt } from '../../db/messaging-groups.js';
 import {
   routeInbound,
   setAccessGate,
@@ -467,7 +467,14 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
     return true;
   }
 
-  const isGroup = event.threadId !== null;
+  // Group vs DM must be read from the messaging group's persisted is_group
+  // flag (set from the platform at auto-create), NOT from event.threadId.
+  // Non-threaded adapters (Telegram, WhatsApp, iMessage) collapse threadId to
+  // null in routeInbound, so `threadId !== null` is always false for them —
+  // which silently wired every Telegram/WhatsApp group as a DM (engage on
+  // every message via pattern='.') instead of mention-sticky.
+  const mg = getMessagingGroup(row.messaging_group_id);
+  const isGroup = mg?.is_group === 1 || event.message?.isGroup === true;
   const engageMode: MessagingGroupAgent['engage_mode'] = isGroup ? 'mention-sticky' : 'pattern';
   const engagePattern = isGroup ? null : '.';
 
